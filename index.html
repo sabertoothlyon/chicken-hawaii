@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Chicken in Hawaiʻi — Kualoa Valley</title>
+<meta name="description" content="You are a feral chicken loose in Kualoa Valley, Oʻahu. Peck bugs and fruit, dodge mongoose, cats and highway traffic, and get back to the coop before dark. Real USGS lidar terrain, FPS chicken-cam included.">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;background:#aee3f5;color:#fdf3d8;font:14px "Trebuchet MS",system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{display:block}
+.sign{position:fixed;background:#3f2f1ee6;border:2px solid #c89b52;border-radius:8px;padding:7px 10px;z-index:5}
+#hud{top:calc(8px + env(safe-area-inset-top,0px));left:8px;max-width:56vw}
+#hud b{font-size:16px}#stats{font-size:13px;margin-top:2px;line-height:1.35}
+#sunbar{height:6px;background:#0008;border-radius:3px;margin-top:5px;overflow:hidden}#sunfill{height:100%;background:linear-gradient(90deg,#ffd23f,#ff8c42);width:100%}
+#map{position:fixed;top:calc(8px + env(safe-area-inset-top,0px));right:8px;width:104px;height:150px;background:#2f86a6;border:2px solid #c89b52;border-radius:8px;z-index:5}
+#cmp{position:fixed;top:calc(164px + env(safe-area-inset-top,0px));right:22px;width:76px;text-align:center;font-weight:700;text-shadow:0 2px 6px #000;z-index:5;pointer-events:none}
+#msg{left:50%;top:38%;transform:translate(-50%,-50%);width:min(90vw,420px);text-align:center;line-height:1.5;z-index:9}
+#msg h1{margin:.1em 0;font-size:26px}#msg button{position:static;width:auto;height:auto;border-radius:8px;padding:10px 18px;font-size:16px;margin-top:8px}
+#toast{left:50%;bottom:calc(118px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);text-align:center;pointer-events:none;white-space:nowrap}
+button{position:fixed;bottom:calc(16px + env(safe-area-inset-bottom,0px));width:66px;height:66px;border-radius:50%;border:2px solid #c89b52;background:#3f2f1ecc;color:#fdf3d8;font:700 13px inherit;touch-action:none;z-index:6}
+button:active{background:#a8481f;scale:.92}
+#peck{right:12px;width:78px;height:78px}#flap{right:102px}#cam{left:12px;width:56px;height:56px;bottom:calc(96px + env(safe-area-inset-bottom,0px))}
+#joy{position:fixed;left:18px;bottom:calc(16px + env(safe-area-inset-bottom,0px));width:104px;height:104px;border-radius:50%;border:2px solid #c89b5288;background:#3f2f1e55;z-index:6}
+#stick{position:absolute;left:32px;top:32px;width:40px;height:40px;border-radius:50%;background:#fdf3d8cc;border:2px solid #c89b52}
+[hidden]{display:none!important}
+</style></head><body>
+<div id="hud" class="sign"><b>🐔 Chicken in Hawaiʻi</b><div id="stats">Loading the valley…</div><div id="sunbar"><div id="sunfill"></div></div></div>
+<canvas id="map" width="208" height="300" aria-label="Valley map"></canvas>
+<div id="cmp">N</div>
+<div id="msg" class="sign" role="status">Loading the valley…</div>
+<div id="toast" class="sign" hidden></div>
+<div id="joy"><div id="stick"></div></div>
+<button id="cam" aria-label="Toggle chicken cam">👁 Cam</button>
+<button id="flap">🪽 Flap</button>
+<button id="peck">🐛 Peck</button>
+<script src="assets/three.min.js"></script>
+<script>
+"use strict";
+(async()=>{
+const $=id=>document.getElementById(id);
+if(!window.THREE||!window.DecompressionStream){$("msg").textContent="This browser could not load the 3D valley. Try a newer browser.";return}
+const ungz=async u=>new Response((await fetch(u)).body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+const D=JSON.parse(new TextDecoder().decode(await ungz("assets/map-data.json.gz")));
+const PH=new Uint8Array(await ungz("assets/dem.bin")),H=new Int16Array(PH.length/2);
+for(let i=0,n=H.length;i<n;i++){H[i]=PH[i]|PH[n+i]<<8;if(i%D.nx)H[i]+=H[i-1]} // row-delta DEM, same as KDLP
+const{W,N,s:S,nx,nz,roads,bld,stops,BND,POND}=D;
+const LC=Uint8Array.from(atob(D.L),c=>c.charCodeAt(0));
+// boundary raster: 1 ranch land, 2 pond (same registration as KDLP)
+const BX0=-3200,BZ0=-3650,BS=10,BW=500,BH=650,BM=new Uint8Array(BW*BH);
+const fillRing=(ring,v)=>{for(let j=0;j<BH;j++){const z=BZ0+(j+.5)*BS,xs=[];for(let i=0,k=ring.length-1;i<ring.length;k=i++){const[xi,zi]=ring[i],[xk,zk]=ring[k];if((zi>z)!==(zk>z))xs.push(xi+(z-zi)*(xk-xi)/(zk-zi))}xs.sort((a,b)=>a-b);for(let q=0;q+1<xs.length;q+=2){const a=Math.max(0,Math.ceil((xs[q]-BX0)/BS-.5)),b=Math.min(BW-1,Math.floor((xs[q+1]-BX0)/BS-.5));for(let i=a;i<=b;i++)BM[j*BW+i]=v}}};
+fillRing(BND,1);POND.forEach(r=>fillRing(r,2));
+const bmAt=(x,z)=>{const i=Math.floor((x-BX0)/BS),j=Math.floor((z-BZ0)/BS);return i>=0&&j>=0&&i<BW&&j<BH?BM[j*BW+i]:0};
+const inBnd=(x,z)=>bmAt(x,z)==1;
+function height(x,z){const fx=(x-W)/S,fz=(z-N)/S,i=Math.floor(fx),j=Math.floor(fz);if(i<0||j<0||i>=nx-1||j>=nz-1)return -5;const u=fx-i,v=fz-j,k=j*nx+i;const h=(H[k]*(1-u)+H[k+1]*u)*(1-v)+(H[k+nx]*(1-u)+H[k+nx+1]*u)*v;const b=bmAt(x,z);return b==1?Math.max(h,3):b==2?-5:h>2?h:-5}
+const slopeAt=(x,z)=>Math.hypot(height(x+14,z)-height(x-14,z),height(x,z+14)-height(x,z-14))/28;
+let seed=987654321;const rnd=()=>(seed=seed*16807%2147483647)/2147483647;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),lerp=(a,b,t)=>a+(b-a)*t;
+
+// ---------- scene: same look as KDLP / Valley Breach ----------
+const scene=new THREE.Scene();scene.background=new THREE.Color("#aee3f5");scene.fog=new THREE.Fog("#9fd9f2",1800,8000);
+const cam=new THREE.PerspectiveCamera(62,innerWidth/innerHeight,.1,40000);
+const ren=new THREE.WebGLRenderer({antialias:true});ren.setPixelRatio(Math.min(devicePixelRatio,1.6));ren.setSize(innerWidth,innerHeight);document.body.prepend(ren.domElement);
+onresize=()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();ren.setSize(innerWidth,innerHeight)};
+const hemi=new THREE.HemisphereLight(0xdff2ff,0x52703a,1.9);scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xfff0cc,1.6);sun.position.set(500,700,300);scene.add(sun);
+const mat=c=>new THREE.MeshLambertMaterial({flatShading:true,color:c,side:THREE.DoubleSide});
+function mesh(g,c,x=0,y=0,z=0,parent=scene){const m=new THREE.Mesh(g,mat(c));m.position.set(x,y,z);parent.add(m);return m}
+
+// terrain: USGS lidar DEM + KDLP landcover colours, rock on the steep pali
+const tg=new THREE.PlaneGeometry((nx-1)*S,(nz-1)*S,nx-1,nz-1).rotateX(-Math.PI/2).translate(W+(nx-1)*S/2,0,N+(nz-1)*S/2);
+const pos=tg.attributes.position,col=[],C=new THREE.Color(),tone=["#d9c78d","#a8a58a","#2f6634","#8f9a4e","#a9bf5c"];
+const sstep=(a,b,v)=>{const t=clamp((v-a)/(b-a),0,1);return t*t*(3-2*t)};
+for(let i=0;i<pos.count;i++){const h=H[i],gx=i%nx,gz=i/nx|0,wx=W+gx*S,wz=N+gz*S,b=bmAt(wx,wz);
+ if(b!=1&&(b==2||((h<12||(h<=20&&(wx>700||wz>1300)))&&Math.hypot(wx-2129,wz-1048)>130))){pos.setY(i,-3);C.set("#25b3c7");col.push(C.r,C.g,C.b);continue}
+ pos.setY(i,b==1?Math.max(h,3):h*Math.min(1,Math.min(gx,nx-1-gx,gz,nz-1-gz)/12));
+ const dx=((H[i+1]??h)-(H[i-1]??h))/(2*S),dz=((H[i+nx]??h)-(H[i-nx]??h))/(2*S),slope=Math.hypot(dx,dz);
+ C.set(tone[LC[i]||4]);if(h<1)C.set("#4d8f3f");
+ if(h>=1){const strata=.5+.5*Math.sin(h*.42+Math.sin(gx*.11)*2.2+gz*.05);
+  const RC=new THREE.Color("#525f47").lerp(new THREE.Color("#7c8266"),strata);
+  const streak=((Math.sin(gx*12.9898+gz*.7)*43758.5453)%1+1)%1;if(streak<.22)RC.multiplyScalar(.72);else if(streak>.74)RC.lerp(new THREE.Color("#3f6b34"),.42);
+  C.lerp(new THREE.Color("#86855f"),sstep(.55,.85,slope)*.35);
+  C.lerp(RC,sstep(.75,1.25,slope)*.94);
+  if(LC[i]==2)C.lerp(new THREE.Color("#1e4d2a"),.34*(1-sstep(.65,1.1,slope)));
+  if(slope<.18&&h<70&&(LC[i]==3||LC[i]==4)){const f=((Math.sin((gx>>3)*12.9898+(gz>>3)*78.233)*43758.5453)%1+1)%1;C.lerp(new THREE.Color(f<.33?"#c2b06a":f<.66?"#93a653":"#7d9a4e"),.42)}
+  if(h<9&&(wx>950||wz>1250))C.lerp(new THREE.Color("#c9bd8a"),.38);
+  if(slope<.22&&h<60){const f=((Math.sin((gx>>2)*12.9898+(gz>>2)*78.233)*43758.5453)%1+1)%1;
+   C.lerp(new THREE.Color(f<.33?"#7fae4e":f<.66?"#93a653":"#c2b06a"),.5)}
+  const sp2=((Math.sin(gx*39.7+gz*17.3)*24634.6)%1+1)%1;C.offsetHSL(0,0,(sp2-.5)*.045)}
+ if(h>250)C.multiplyScalar(.93);if(b!=1){const g=(C.r+C.g+C.b)/3;C.setRGB(C.r*.78+g*.22,C.g*.78+g*.22,C.b*.78+g*.22).multiplyScalar(.96)}
+ col.push(C.r,C.g,C.b)}
+tg.setAttribute("color",new THREE.Float32BufferAttribute(col,3));tg.computeVertexNormals();
+scene.add(new THREE.Mesh(tg,new THREE.MeshLambertMaterial({flatShading:true,vertexColors:true})));
+mesh(new THREE.PlaneGeometry(30000,30000).rotateX(-Math.PI/2),"#25b3c7",0,-1,0);
+for(const ring of POND){const sh=new THREE.Shape(ring.map(([x,z])=>new THREE.Vector2(x,-z)));
+ const m=new THREE.Mesh(new THREE.ShapeGeometry(sh).rotateX(-Math.PI/2),new THREE.MeshLambertMaterial({color:"#17455e",flatShading:true,side:THREE.DoubleSide}));m.position.y=.35;scene.add(m)}
+// yellow ranch boundary ribbon, like KDLP
+{const v=[],ix=[];for(const ring of[BND,...POND]){const base=v.length/3;
+ for(let i=0;i<=ring.length;i++){const[x,z]=ring[i%ring.length],[ax,az]=ring[(i+1)%ring.length],[px,pz]=ring[(i+ring.length-1)%ring.length];
+  let dx=ax-px,dz=az-pz;const l=Math.hypot(dx,dz)||1;dx/=l;dz/=l;const y=Math.max(1.2,height(x,z))+1.2;
+  v.push(x-dz*2.2,y,z+dx*2.2,x+dz*2.2,y,z-dx*2.2);if(i<ring.length){const a=base+i*2;ix.push(a,a+1,a+2,a+1,a+3,a+2)}}}
+ const g=new THREE.BufferGeometry();g.setAttribute("position",new THREE.Float32BufferAttribute(v,3));g.setIndex(ix);g.computeVertexNormals();
+ scene.add(new THREE.Mesh(g,new THREE.MeshBasicMaterial({color:"#ffd23f",side:THREE.DoubleSide})))}
+
+// roads (dirt tan, highway grey) as terrain-hugging ribbons
+function ribbon(pts,w,color,yOff){const v=[],ix=[];let n=0;
+ for(let i=0;i<pts.length;i++){const[x,z]=pts[i],[ax,az]=pts[Math.min(i+1,pts.length-1)],[px,pz]=pts[Math.max(i-1,0)];
+  let dx=ax-px,dz=az-pz;const l=Math.hypot(dx,dz)||1;dx/=l;dz/=l;
+  v.push(x-dz*w/2,Math.max(.5,height(x-dz*w/2,z+dx*w/2))+yOff,z+dx*w/2,x+dz*w/2,Math.max(.5,height(x+dz*w/2,z-dx*w/2))+yOff,z-dx*w/2);
+  if(i>0){const a=(i-1)*2;ix.push(a,a+1,a+2,a+1,a+3,a+2)}n++}
+ const g=new THREE.BufferGeometry();g.setAttribute("position",new THREE.Float32BufferAttribute(v,3));g.setIndex(ix);g.computeVertexNormals();
+ scene.add(new THREE.Mesh(g,new THREE.MeshLambertMaterial({flatShading:true,color,side:THREE.DoubleSide})))}
+let highway=null;
+for(const[w,t,p]of roads){if(p.length<2)continue;ribbon(p,w,t==0?"#4a4d52":"#c9b083",t==0?.55:.45);
+ if(t==0&&(!highway||p.length>highway.length))highway=p}
+
+// buildings from KDLP footprints
+for(const fp of bld){if(fp.length<3)continue;let cx=0,cz=0;fp.forEach(([x,z])=>{cx+=x;cz+=z});cx/=fp.length;cz/=fp.length;
+ if(!inBnd(cx,cz))continue;const y=Math.max(3,height(cx,cz));
+ mesh(new THREE.BoxGeometry(16,7,12),rnd()<.5?"#b56a45":"#8a6b4a",cx,y+3.5,cz).rotation.y=rnd()*3;
+ const roof=mesh(new THREE.ConeGeometry(11,5,4),"#6e3b2a",cx,y+9.5,cz);roof.rotation.y=Math.PI/4}
+
+// instanced forest: canopy blobs + trunks where landcover says forest/scrub
+{const spots=[];for(let gz=0;gz<nz;gz++)for(let gx=0;gx<nx;gx++){const i=gz*nx+gx,c=LC[i];if(c!=2&&c!=3)continue;
+  const x=W+gx*S+(rnd()-.5)*16,z=N+gz*S+(rnd()-.5)*16;if(!inBnd(x,z))continue;
+  const h=height(x,z);if(h<3||h>420)continue;const sl=slopeAt(x,z);if(sl>1.15)continue;
+  const dens=c==2?.5:.32;if(rnd()>dens*(1-sl*.55))continue;spots.push([x,h,z,c])}
+ if(spots.length>9500){const step=spots.length/9500,keep=[];for(let i=0;i<spots.length;i+=step)keep.push(spots[Math.floor(i)]);spots.length=0;spots.push(...keep)}
+ const canopy=new THREE.InstancedMesh(new THREE.IcosahedronGeometry(5.2,0),mat("#ffffff"),spots.length);
+ const trunk=new THREE.InstancedMesh(new THREE.CylinderGeometry(.5,.8,6,5),mat("#5a4632"),spots.length);
+ const M=new THREE.Matrix4(),Q=new THREE.Quaternion(),E=new THREE.Euler(),V=new THREE.Vector3(),SC=new THREE.Vector3(),CC=new THREE.Color();
+ spots.forEach(([x,h,z,c],i)=>{const sc=.8+rnd()*1.5;E.set(0,rnd()*6.3,0);Q.setFromEuler(E);
+  M.compose(V.set(x,h+6*sc,z),Q,SC.set(sc,sc*(0.85+rnd()*.5),sc));canopy.setMatrixAt(i,M);
+  canopy.setColorAt(i,CC.set(c==2?"#24512c":"#47763a").offsetHSL(0,0,(rnd()-.5)*.09));
+  M.compose(V.set(x,h+3*sc,z),Q,SC.set(sc,sc,sc));trunk.setMatrixAt(i,M)});
+ scene.add(canopy,trunk)}
+
+// stop labels so the valley reads like KDLP
+function label(text,x,z,big){const c=document.createElement("canvas");c.width=512;c.height=80;const g=c.getContext("2d");
+ g.fillStyle="#3f2f1ee6";g.fillRect(0,0,512,80);g.fillStyle="#fdf3d8";g.font="bold 38px Trebuchet MS,sans-serif";g.textAlign="center";g.textBaseline="middle";g.fillText(text,256,42);
+ const sp=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c),transparent:true,depthTest:false}));
+ sp.position.set(x,Math.max(3,height(x,z))+(big?40:26),z);sp.scale.set(big?64:38,big?10:6,1);sp.renderOrder=5;scene.add(sp);return sp}
+for(const[name,x,z]of stops)label(name,x,z);
+label("Puʻu ʻŌhulehule",-2621,800,true);label("Mokoliʻi",2129,1048);label("Mōliʻi Fishpond",820,1330);label("Secret Island",560,1735);
+
+// ---------- the chicken ----------
+function chickenMesh(bodyC,wingC){const g=new THREE.Group();
+ const body=mesh(new THREE.SphereGeometry(.62,10,8),bodyC,0,.78,0,g);body.scale.set(.85,.9,1.25);
+ const headG=new THREE.Group();headG.position.set(0,1.28,.62);g.add(headG);
+ mesh(new THREE.SphereGeometry(.34,10,8),bodyC,0,.12,.05,headG);
+ const beak=mesh(new THREE.ConeGeometry(.14,.42,6),"#ff9f1c",0,.08,.48,headG);beak.rotation.x=Math.PI/2;
+ for(let i=0;i<3;i++)mesh(new THREE.SphereGeometry(.13,7,6),"#d62828",0,.46,-.08+i*.15,headG);
+ mesh(new THREE.SphereGeometry(.11,7,6),"#d62828",0,-.18,.3,headG); // wattle
+ for(const sx of[-1,1])mesh(new THREE.SphereGeometry(.055,6,5),"#141414",sx*.27,.2,.3,headG);
+ const tail=new THREE.Group();tail.position.set(0,1.05,-.68);g.add(tail);
+ for(let i=-2;i<=2;i++){const f=mesh(new THREE.ConeGeometry(.13,1.05,5),wingC,i*.14,.42,-.18,tail);f.rotation.x=-.75;f.rotation.z=i*.22}
+ const wings=[];
+ for(const sx of[-1,1]){const w=new THREE.Group();w.position.set(sx*.5,.95,.05);g.add(w);
+  const wm=mesh(new THREE.SphereGeometry(.5,8,6),wingC,sx*.22,-.12,-.05,w);wm.scale.set(.32,.75,1.15);wings.push(w)}
+ const legs=[];
+ for(const sx of[-1,1]){const l=new THREE.Group();l.position.set(sx*.24,.5,0);g.add(l);
+  mesh(new THREE.CylinderGeometry(.045,.045,.52,5),"#ff9f1c",0,-.26,0,l);
+  for(let tI=-1;tI<=1;tI++){const toe=mesh(new THREE.CylinderGeometry(.03,.03,.3,4),"#ff9f1c",tI*.09,-.52,.13,l);toe.rotation.x=Math.PI/2;toe.rotation.y=tI*.5}
+  legs.push(l)}
+ g.userData={headG,wings,legs,tail};return g}
+const chicken=chickenMesh("#f4ead8","#b08954");chicken.scale.setScalar(1.5);scene.add(chicken);
+// FPS beak/comb overlay so chicken-cam still feels like a chicken
+const fpsRig=new THREE.Group();cam.add(fpsRig);scene.add(cam);
+{const beak=mesh(new THREE.ConeGeometry(.045,.24,6),"#ff9f1c",0,-.3,-.72,fpsRig);beak.rotation.x=-Math.PI/2+.35;
+ for(const sx of[-1,1]){const w=mesh(new THREE.SphereGeometry(.22,8,6),"#b08954",sx*.78,-.52,-.4,fpsRig);w.scale.set(.3,.65,1.1);w.name="fpsWing"+sx}
+ fpsRig.visible=false}
+
+// coop home base near Visitor Center
+const COOP={x:1210,z:40};
+{const y=Math.max(3,height(COOP.x,COOP.z));COOP.y=y;
+ mesh(new THREE.BoxGeometry(14,7,10),"#a8481f",COOP.x,y+3.5,COOP.z);
+ const roof=mesh(new THREE.ConeGeometry(10,5,4),"#6e3b2a",COOP.x,y+9.5,COOP.z);roof.rotation.y=Math.PI/4;
+ mesh(new THREE.BoxGeometry(4,4.5,.4),"#2b1d12",COOP.x,y+2.2,COOP.z+5.1);
+ const ramp=mesh(new THREE.BoxGeometry(3,.3,8),"#c9a86a",COOP.x,y+1,COOP.z+9);ramp.rotation.x=.28;
+ for(let i=0;i<10;i++){const a=i/10*Math.PI*2;mesh(new THREE.CylinderGeometry(.18,.18,3.4,5),"#8a6b4a",COOP.x+Math.cos(a)*17,y+1.7,COOP.z+Math.sin(a)*17)}
+ label("🏠 Coop",COOP.x,COOP.z)}
+
+// ---------- critters: mongoose + cats ----------
+function mongooseMesh(){const g=new THREE.Group();
+ const b=mesh(new THREE.SphereGeometry(.5,9,7),"#8a7a5c",0,.5,0,g);b.scale.set(.8,.75,1.7);
+ const sn=mesh(new THREE.ConeGeometry(.26,.7,7),"#7a6a4e",0,.55,.95,g);sn.rotation.x=Math.PI/2;
+ for(const sx of[-1,1]){mesh(new THREE.SphereGeometry(.06,6,5),"#141414",sx*.16,.68,.78,g);
+  mesh(new THREE.SphereGeometry(.1,6,5),"#6e5f45",sx*.24,.82,.45,g)}
+ const tail=mesh(new THREE.CylinderGeometry(.09,.16,1.5,6),"#6e5f45",0,.45,-1.15,g);tail.rotation.x=1.25;
+ const legs=[];for(const[sx,sz]of[[-1,.5],[1,.5],[-1,-.5],[1,-.5]]){const l=new THREE.Group();l.position.set(sx*.3,.42,sz);g.add(l);
+  mesh(new THREE.CylinderGeometry(.06,.06,.44,5),"#6e5f45",0,-.22,0,l);legs.push(l)}
+ g.userData.legs=legs;g.scale.setScalar(1.35);return g}
+function catMesh(color){const g=new THREE.Group();
+ const b=mesh(new THREE.SphereGeometry(.52,9,7),color,0,.72,0,g);b.scale.set(.8,.85,1.45);
+ mesh(new THREE.SphereGeometry(.36,9,7),color,0,1.12,.68,g);
+ for(const sx of[-1,1]){const ear=mesh(new THREE.ConeGeometry(.13,.3,4),color,sx*.2,1.48,.62,g);
+  mesh(new THREE.SphereGeometry(.06,6,5),"#7ee787",sx*.14,1.18,.98,g)}
+ const tail=mesh(new THREE.CylinderGeometry(.07,.1,1.4,6),color,0,1.15,-.85,g);tail.rotation.x=-.7;
+ const legs=[];for(const[sx,sz]of[[-1,.45],[1,.45],[-1,-.45],[1,-.45]]){const l=new THREE.Group();l.position.set(sx*.28,.55,sz);g.add(l);
+  mesh(new THREE.CylinderGeometry(.07,.07,.56,5),color,0,-.28,0,l);legs.push(l)}
+ g.userData.legs=legs;g.scale.setScalar(1.3);return g}
+
+// ---------- collectibles ----------
+const treats=[]; // {kind,x,z,mesh,taken}
+function treatMesh(kind){const g=new THREE.Group();
+ if(kind=="bug"){const b=mesh(new THREE.SphereGeometry(.34,8,6),"#3a2e5c",0,.4,0,g);b.scale.set(.85,.7,1.25);
+  mesh(new THREE.SphereGeometry(.2,7,6),"#241c3d",0,.42,.42,g);
+  for(const sx of[-1,1])for(let i=0;i<3;i++){const l=mesh(new THREE.CylinderGeometry(.035,.035,.55,4),"#241c3d",sx*.36,.25,-.25+i*.25,g);l.rotation.z=sx*1.1}}
+ else if(kind=="fruit"){mesh(new THREE.SphereGeometry(.42,9,7),"#ffb703",0,.45,0,g);
+  const lf=mesh(new THREE.ConeGeometry(.16,.5,5),"#2e7d32",0,.95,0,g);lf.rotation.z=.5}
+ else if(kind=="egg"){const e=mesh(new THREE.SphereGeometry(.36,9,7),"#fff6e5",0,.45,0,g);e.scale.set(.85,1.15,.85)}
+ else{for(let i=0;i<7;i++)mesh(new THREE.SphereGeometry(.13,6,5),"#e9c46a",(rnd()-.5)*.8,.18,(rnd()-.5)*.8,g)}
+ const ring=mesh(new THREE.TorusGeometry(1.15,.09,6,20),"#ffd23f",0,.22,0,g);ring.rotation.x=Math.PI/2;ring.material=new THREE.MeshBasicMaterial({color:"#ffd23f"});
+ return g}
+function scatterTreats(n){for(const t of treats)scene.remove(t.mesh);treats.length=0;
+ const kinds=["bug","bug","bug","fruit","fruit","seed","seed","egg"];
+ let placed=0,guard=0;
+ while(placed<n&&guard++<n*60){const[,x,z]=stops[Math.floor(rnd()*stops.length)];
+  const tx=x+(rnd()-.5)*900,tz=z+(rnd()-.5)*900;
+  if(!inBnd(tx,tz)||height(tx,tz)<3||slopeAt(tx,tz)>.55)continue;
+  const kind=kinds[Math.floor(rnd()*kinds.length)],m=treatMesh(kind);
+  m.position.set(tx,height(tx,tz),tz);scene.add(m);
+  treats.push({kind,x:tx,z:tz,mesh:m,taken:false,phase:rnd()*6.3});placed++}}
+
+// cars on the highway — cross carefully, chicken
+const cars=[];
+if(highway){const cum=[0];for(let i=1;i<highway.length;i++)cum.push(cum[i-1]+Math.hypot(highway[i][0]-highway[i-1][0],highway[i][1]-highway[i-1][1]));
+ const total=cum[cum.length-1],colors=["#d62828","#4361ee","#f4f1de","#2a9d8f","#e76f51","#9d4edd"];
+ for(let i=0;i<7;i++){const g=new THREE.Group(),c=colors[i%colors.length];
+  mesh(new THREE.BoxGeometry(3.4,1.3,7.5),c,0,1.05,0,g);mesh(new THREE.BoxGeometry(3,1.15,3.8),"#22303c",0,2.15,-.3,g);
+  for(const[sx,sz]of[[-1,2.4],[1,2.4],[-1,-2.4],[1,-2.4]]){const w=mesh(new THREE.CylinderGeometry(.72,.72,.5,10),"#1a1a1a",sx*1.6,.72,sz,g);w.rotation.z=Math.PI/2}
+  scene.add(g);cars.push({g,d:rnd()*total,dir:i%2?1:-1,speed:26+rnd()*14,cum,total})}}
+function carPos(car){let d=((car.d%car.total)+car.total)%car.total;const cum=car.cum;
+ let lo=0,hi=cum.length-1;while(lo<hi){const mid=(lo+hi)>>1;cum[mid]<d?lo=mid+1:hi=mid}
+ const i=Math.max(1,lo),seg=cum[i]-cum[i-1]||1,t=(d-cum[i-1])/seg;
+ const[a,b]=highway[i-1],[c,e]=highway[i];
+ return{x:lerp(a,c,t),z:lerp(b,e,t),ang:Math.atan2((c-a)*car.dir,(e-b)*car.dir)}}
+
+// ---------- game state ----------
+const G={playing:false,day:1,hearts:3,score:0,bugs:0,fruit:0,eggs:0,timeLeft:240,invuln:0,peckT:0,flapV:0,airY:0,fps:false,over:false};
+const P={x:COOP.x+26,z:COOP.z+26,dir:-1.92,speed:0,y:0};
+const predators=[];
+function spawnPredators(){for(const p of predators)scene.remove(p.g);predators.length=0;
+ const nM=3+G.day,nC=2+Math.floor(G.day/2);
+ for(let i=0;i<nM;i++)addPred("mongoose");for(let i=0;i<nC;i++)addPred("cat")}
+function addPred(kind){const g=kind=="mongoose"?mongooseMesh():catMesh(["#3d405b","#e07a5f","#f2cc8f","#606c38"][Math.floor(rnd()*4)]);
+ let x=P.x,z=P.z,guard=0;
+ while(guard++<80){x=P.x+(rnd()-.5)*1400;z=P.z+(rnd()-.5)*1400;
+  if(inBnd(x,z)&&height(x,z)>=3&&slopeAt(x,z)<.6&&Math.hypot(x-P.x,z-P.z)>260)break}
+ g.position.set(x,height(x,z),z);scene.add(g);
+ predators.push({kind,g,x,z,dir:rnd()*6.3,state:"prowl",t:rnd()*3,phase:rnd()*6.3})}
+
+function toast(t,ms=2200){const el=$("toast");el.textContent=t;el.hidden=false;clearTimeout(toast._t);toast._t=setTimeout(()=>el.hidden=true,ms)}
+function stats(){const left=treats.filter(t=>!t.taken).length;
+ $("stats").innerHTML=`❤️ ${"♥".repeat(G.hearts)}${"♡".repeat(Math.max(0,3-G.hearts))} · Day ${G.day} · ⭐ ${G.score}<br>🐛 ${G.bugs} · 🥭 ${G.fruit} · 🥚 ${G.eggs} · treats left ${left}<br>${G.fps?"👁 Chicken-cam":"🐔 Third-person"} · coop ${Math.round(Math.hypot(P.x-COOP.x,P.z-COOP.z))}m ${arrowTo(COOP.x,COOP.z)}`;
+ $("sunfill").style.width=clamp(G.timeLeft/240*100,0,100)+"%"}
+function arrowTo(x,z){let a=Math.atan2(x-P.x,z-P.z)-P.dir;while(a>Math.PI)a-=6.283;while(a<-Math.PI)a+=6.283;
+ return["⬆️","↗️","➡️","↘️","⬇️","↙️","⬅️","↖️"][Math.round(((a+Math.PI)/6.283)*8)%8]}
+function startDay(){G.hearts=3;G.timeLeft=240;G.invuln=2;G.over=false;G.playing=true;
+ P.x=COOP.x+26;P.z=COOP.z+26;P.dir=-1.92;P.speed=0;G.airY=0;G.flapV=0;
+ scatterTreats(26+G.day*4);spawnPredators();$("msg").hidden=true;stats();
+ toast(`☀️ Day ${G.day} — peck treats, dodge mongoose & cats, home by dark!`,3200)}
+function endDay(won,why){G.playing=false;G.over=true;
+ const bonus=won?Math.round(G.timeLeft)*2+G.hearts*150:0;G.score+=bonus;
+ $("msg").innerHTML=won?`<h1>🌅 Home before dark!</h1>Day ${G.day} done. Sunset bonus +${bonus}.<br>⭐ Score ${G.score} · 🐛 ${G.bugs} · 🥭 ${G.fruit} · 🥚 ${G.eggs}<br><button id="next">▶ Day ${G.day+1} — more mongoose</button>`
+  :`<h1>${why}</h1>⭐ Score ${G.score} · 🐛 ${G.bugs} · 🥭 ${G.fruit} · 🥚 ${G.eggs}<br><button id="next">▶ Try day ${G.day} again</button>`;
+ $("msg").hidden=false;
+ $("next").onclick=()=>{if(won)G.day++;startDay()};stats()}
+
+// ---------- input ----------
+const keys={};addEventListener("keydown",e=>{keys[e.key.toLowerCase()]=true;
+ if(e.key.toLowerCase()=="c")toggleCam();if(e.key==" ")doFlap();if(e.key.toLowerCase()=="e"||e.key.toLowerCase()=="f")doPeck()});
+addEventListener("keyup",e=>keys[e.key.toLowerCase()]=false);
+let joyX=0,joyY=0,joyId=null;
+const joy=$("joy"),stick=$("stick");
+joy.addEventListener("pointerdown",e=>{joyId=e.pointerId;joy.setPointerCapture(e.pointerId);joyMove(e)});
+joy.addEventListener("pointermove",e=>{if(e.pointerId==joyId)joyMove(e)});
+const joyEnd=e=>{if(e.pointerId==joyId){joyId=null;joyX=joyY=0;stick.style.left="32px";stick.style.top="32px"}};
+joy.addEventListener("pointerup",joyEnd);joy.addEventListener("pointercancel",joyEnd);
+function joyMove(e){const r=joy.getBoundingClientRect();let dx=e.clientX-(r.left+52),dy=e.clientY-(r.top+52);
+ const l=Math.hypot(dx,dy);if(l>38){dx*=38/l;dy*=38/l}joyX=dx/38;joyY=dy/38;
+ stick.style.left=32+dx+"px";stick.style.top=32+dy+"px"}
+let lookId=null,lookX=0,lookY=0,pitch=.1;
+ren.domElement.addEventListener("pointerdown",e=>{lookId=e.pointerId;lookX=e.clientX;lookY=e.clientY});
+addEventListener("pointermove",e=>{if(e.pointerId!=lookId)return;
+ P.dir-=(e.clientX-lookX)*.005;pitch=clamp(pitch+(e.clientY-lookY)*.004,-.25,1.1);lookX=e.clientX;lookY=e.clientY});
+addEventListener("pointerup",e=>{if(e.pointerId==lookId)lookId=null});
+function toggleCam(){G.fps=!G.fps;chicken.visible=!G.fps;fpsRig.visible=G.fps;stats();
+ toast(G.fps?"👁 Chicken-cam — this is the valley at beak height":"🐔 Third-person")}
+$("cam").onclick=toggleCam;
+function doPeck(){if(!G.playing||G.peckT>0)return;G.peckT=.45;
+ let best=null,bd=9;for(const t of treats){if(t.taken)continue;const d=Math.hypot(t.x-P.x,t.z-P.z);if(d<bd){bd=d;best=t}}
+ if(best){best.taken=true;scene.remove(best.mesh);
+  const pts={bug:50,fruit:80,seed:30,egg:150}[best.kind];G.score+=pts;
+  if(best.kind=="bug")G.bugs++;else if(best.kind=="fruit")G.fruit++;else if(best.kind=="egg")G.eggs++;
+  toast(`${{bug:"🐛 Bug!",fruit:"🥭 Mango!",seed:"🌾 Seed!",egg:"🥚 Egg!"}[best.kind]} +${pts}`);stats()}}
+$("peck").onclick=doPeck;
+function doFlap(){if(!G.playing)return;if(G.airY<.2)G.flapV=13;else G.flapV=Math.max(G.flapV,6)}
+$("flap").onclick=doFlap;
+
+// minimap
+const mapC=$("map").getContext("2d");
+const mx=x=>(x+3200)/5000*208,mz=z=>(z+3650)/6500*300;
+function drawMap(){mapC.fillStyle="#2f86a6";mapC.fillRect(0,0,208,300);
+ mapC.beginPath();BND.forEach(([x,z],i)=>i?mapC.lineTo(mx(x),mz(z)):mapC.moveTo(mx(x),mz(z)));mapC.closePath();
+ mapC.fillStyle="#4d8f3f";mapC.fill();mapC.strokeStyle="#ffd23f";mapC.stroke();
+ for(const ring of POND){mapC.beginPath();ring.forEach(([x,z],i)=>i?mapC.lineTo(mx(x),mz(z)):mapC.moveTo(mx(x),mz(z)));mapC.closePath();mapC.fillStyle="#17455e";mapC.fill()}
+ mapC.fillStyle="#ffd23f";for(const t of treats)if(!t.taken)mapC.fillRect(mx(t.x)-1.5,mz(t.z)-1.5,3,3);
+ mapC.fillStyle="#ff5252";for(const p of predators){mapC.beginPath();mapC.arc(mx(p.x),mz(p.z),3,0,6.3);mapC.fill()}
+ mapC.font="13px sans-serif";mapC.fillText("🏠",mx(COOP.x)-7,mz(COOP.z)+5);
+ mapC.save();mapC.translate(mx(P.x),mz(P.z));mapC.rotate(Math.atan2(Math.sin(P.dir),-Math.cos(P.dir))+Math.PI);
+ mapC.fillStyle="#fff";mapC.beginPath();mapC.moveTo(0,-7);mapC.lineTo(5,6);mapC.lineTo(-5,6);mapC.closePath();mapC.fill();mapC.restore()}
+
+// ---------- main loop ----------
+let last=performance.now(),walkPhase=0,statT=0;
+function frame(now){requestAnimationFrame(frame);const dt=Math.min(.05,(now-last)/1000);last=now;const t=now/1000;
+ // movement input, camera-relative heading = chicken heading
+ let fwd=0,turn=0;
+ if(keys.w||keys.arrowup)fwd+=1;if(keys.s||keys.arrowdown)fwd-=.6;
+ if(keys.a||keys.arrowleft)turn+=1;if(keys.d||keys.arrowright)turn-=1;
+ fwd+=-joyY;turn+=-joyX*1.4;
+ const sprint=keys.shift?1.65:1;
+ if(G.playing){P.dir+=turn*2.4*dt;
+  const target=fwd*15*sprint;P.speed=lerp(P.speed,target,1-Math.exp(-dt*6));
+  let nx2=P.x+Math.sin(P.dir)*P.speed*dt,nz2=P.z+Math.cos(P.dir)*P.speed*dt;
+  const steep=slopeAt(nx2,nz2)>.95&&G.airY<2;
+  if(inBnd(nx2,nz2)&&height(nx2,nz2)>=2&&!steep){P.x=nx2;P.z=nz2}
+  else if(inBnd(nx2,P.z)&&height(nx2,P.z)>=2){P.x=nx2}
+  else if(inBnd(P.x,nz2)&&height(P.x,nz2)>=2){P.z=nz2}
+  // flap / glide
+  G.flapV-=30*dt;G.airY+=G.flapV*dt;
+  if(G.airY<=0){G.airY=0;G.flapV=0}
+  if(G.airY>26){G.airY=26;G.flapV=Math.min(G.flapV,0)}
+  // day timer + sun
+  G.timeLeft-=dt;const dayFrac=clamp(G.timeLeft/240,0,1);
+  const sunA=lerp(-.5,2.6,1-dayFrac);
+  sun.position.set(P.x+Math.cos(sunA)*900,Math.max(60,Math.sin(sunA)*900),P.z+300);
+  const dusk=1-dayFrac;
+  scene.background.setHSL(.55-dusk*.45,.65,lerp(.82,.45,dusk));
+  scene.fog.color.copy(scene.background).lerp(new THREE.Color("#9fd9f2"),.45);
+  hemi.intensity=lerp(1.9,.75,dusk);sun.intensity=lerp(1.6,.55,dusk);
+  if(G.timeLeft<=0){endDay(false,"🌙 Dark caught you out in the valley!")}
+  if(G.invuln>0)G.invuln-=dt;
+  // home?
+  if(Math.hypot(P.x-COOP.x,P.z-COOP.z)<15&&G.timeLeft<225)endDay(true);
+ }
+ P.y=Math.max(3,height(P.x,P.z))+G.airY;
+ // chicken animation: run legs, head bob, peck, wing flap
+ walkPhase+=Math.abs(P.speed)*dt*1.15;
+ const u=chicken.userData;
+ u.legs[0].rotation.x=Math.sin(walkPhase)*clamp(Math.abs(P.speed)/12,0,1)*.9;
+ u.legs[1].rotation.x=Math.sin(walkPhase+Math.PI)*clamp(Math.abs(P.speed)/12,0,1)*.9;
+ if(G.peckT>0){G.peckT-=dt;u.headG.rotation.x=Math.sin((.45-G.peckT)/.45*Math.PI)*1.15}
+ else u.headG.rotation.x=Math.sin(walkPhase*2)*.12*clamp(Math.abs(P.speed)/12,0,1);
+ const flap=G.airY>.2?Math.sin(t*26)*.95:Math.sin(t*2)*.06;
+ u.wings[0].rotation.z=flap;u.wings[1].rotation.z=-flap;
+ u.tail.rotation.x=Math.sin(t*3)*.08;
+ chicken.position.set(P.x,P.y,P.z);chicken.rotation.y=P.dir;
+ chicken.rotation.x=clamp(-P.speed*.006,-.12,.12)+(G.airY>.2?.18:0);
+ chicken.visible=!G.fps&&(G.invuln<=0||Math.floor(t*10)%2==0);
+ // treats bob/spin, auto-peck prompt
+ for(const tr of treats){if(tr.taken)continue;tr.mesh.position.y=height(tr.x,tr.z)+Math.sin(t*2.4+tr.phase)*.35;tr.mesh.rotation.y=t*1.4+tr.phase}
+ // predators prowl / stalk / pounce
+ if(G.playing)for(const p of predators){const dx=P.x-p.x,dz=P.z-p.z,dist=Math.hypot(dx,dz);
+  p.t-=dt;
+  const see=dist<(p.kind=="cat"?330:270)&&G.airY<7;
+  if(see&&p.state=="prowl"){p.state="stalk";toast(p.kind=="cat"?"🐱 A cat has spotted you!":"🦡 Mongoose incoming!",1600)}
+  if(p.state=="stalk"&&!see)p.state="prowl";
+  let spd=p.kind=="cat"?7:6;
+  if(p.state=="stalk"){p.dir=Math.atan2(dx,dz);
+   if(p.kind=="cat"&&dist<120){spd=dist<42?21:11} // cats crouch-stalk then pounce
+   else spd=p.kind=="mongoose"?16.5:12;
+   if(dist<7&&G.invuln<=0&&G.airY<3){G.hearts--;G.invuln=2.5;G.flapV=11;
+    toast(p.kind=="cat"?"🐱 Cat got a mouthful of feathers! -1 ❤️":"🦡 Mongoose nipped you! -1 ❤️",2400);
+    p.state="prowl";p.dir+=2.6;stats();
+    if(G.hearts<=0)endDay(false,p.kind=="cat"?"🐱 The cat wins this round.":"🦡 The mongoose wins this round.")}}
+  else if(p.t<=0){p.t=2+rnd()*3;p.dir=rnd()*6.3}
+  const px2=p.x+Math.sin(p.dir)*spd*dt,pz2=p.z+Math.cos(p.dir)*spd*dt;
+  if(inBnd(px2,pz2)&&height(px2,pz2)>=2&&slopeAt(px2,pz2)<.8){p.x=px2;p.z=pz2}else p.dir+=2.2;
+  p.phase+=spd*dt*1.6;
+  p.g.position.set(p.x,Math.max(3,height(p.x,p.z)),p.z);p.g.rotation.y=p.dir;
+  p.g.userData.legs.forEach((l,i)=>l.rotation.x=Math.sin(p.phase+(i%2)*Math.PI)*.7)}
+ // cars
+ for(const car of cars){car.d+=car.dir*car.speed*dt;const cp=carPos(car);
+  car.g.position.set(cp.x,Math.max(2,height(cp.x,cp.z))+.2,cp.z);car.g.rotation.y=cp.ang;
+  if(G.playing&&G.invuln<=0&&G.airY<3&&Math.hypot(cp.x-P.x,cp.z-P.z)<7.5){
+   G.hearts--;G.invuln=2.5;G.flapV=13;toast("🚗 Highway traffic! Feathers everywhere! -1 ❤️",2400);stats();
+   if(G.hearts<=0)endDay(false,"🚗 Why did the chicken cross Kamehameha Highway?")}}
+ // camera
+ if(G.fps){const bob=Math.sin(walkPhase*2)*.09*clamp(Math.abs(P.speed)/14,0,1);
+  cam.position.set(P.x,P.y+2.35+bob,P.z);
+  cam.lookAt(P.x+Math.sin(P.dir)*40,P.y+2.35-Math.tan(pitch)*40,P.z+Math.cos(P.dir)*40);
+  fpsRig.children.forEach(c=>{if(c.name.startsWith("fpsWing"))c.rotation.z=(c.name.endsWith("-1")?1:-1)*(G.airY>.2?Math.sin(t*26)*.8:.1)})}
+ else{const back=20,up=6.5;
+  const cx=P.x-Math.sin(P.dir)*back,cz=P.z-Math.cos(P.dir)*back;
+  cam.position.lerp(new THREE.Vector3(cx,Math.max(P.y+up,height(cx,cz)+4),cz),1-Math.exp(-dt*5));
+  cam.lookAt(P.x,P.y+3.2,P.z)}
+ const dirs=["N","NE","E","SE","S","SW","W","NW"];
+ let hd=Math.atan2(Math.sin(P.dir),-Math.cos(P.dir));if(hd<0)hd+=6.283;
+ $("cmp").textContent="🧭 "+dirs[Math.round(hd/6.283*8)%8];
+ statT-=dt;if(statT<=0){statT=.5;if(G.playing)stats();drawMap()}
+ ren.render(scene,cam)}
+// intro
+P.y=Math.max(3,height(P.x,P.z));chicken.position.set(P.x,P.y,P.z);
+cam.position.set(P.x-Math.sin(P.dir)*20,P.y+6.5,P.z-Math.cos(P.dir)*20);cam.lookAt(P.x,P.y+3.2,P.z);
+scatterTreats(30);drawMap();stats();
+$("msg").innerHTML=`<h1>🐔 Chicken in Hawaiʻi</h1>
+You're a feral chicken loose in <b>Kualoa Valley</b> — the real lidar cliffs, pali and pond from KDLP.<br>
+Peck 🐛 bugs, 🥭 mangoes, 🌾 seed and 🥚 eggs. Dodge 🦡 mongoose, 🐱 cats and 🚗 highway traffic. Flap to escape. Get back to the 🏠 coop before dark.<br>
+<small>Joystick / WASD to run · drag to look · <b>C</b> chicken-cam · <b>Space</b> flap · <b>E</b> peck</small><br>
+<button id="start">▶ Start day 1</button>`;
+$("start").onclick=startDay;
+const QP=new URLSearchParams(location.search);if(QP.has("fps")&&!G.fps)toggleCam();if(QP.has("auto"))startDay();
+requestAnimationFrame(frame);
+window.__chicken={G,P,treats,predators,startDay,doPeck,doFlap,toggleCam};
+})();
+// chicken-hawaii build end
+</script></body></html>
